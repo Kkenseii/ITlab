@@ -44,7 +44,7 @@ python main.py -f fade    -i cat.jpg -o fade.png --alpha 0.5 --desaturation 0.6
 python main.py -f film    -i cat.jpg -o film.png --grain 12 --contrast 1.3 --seed 1
 python main.py -f matte   -i cat.jpg -o matte.png --radius 0.6 --feather 0.4
 python main.py -f aged    -i cat.jpg -o aged.png --noise 14 --scratches 50 --dust 400
-python main.py -f neon    -i cat.jpg -o neon.png --color 0 255 255 --glow_radius 8
+python main.py -f neon    -i cat.jpg -o neon.png --color 255,0,255 --glow_radius 8
 ```
 
 При ошибке (нет файла, файл не изображение, неверные параметры) выводится сообщение

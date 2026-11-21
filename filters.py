@@ -2,36 +2,45 @@ from abc import ABC, abstractmethod
 
 import numpy as np
 
+from numpy.lib.stride_tricks import sliding_window_view
+
+BRIGHTNESS_WEIGHTS = np.array([0.114, 0.587, 0.299])
+
+SEPIA_MATRIX = np.array([[0.131, 0.534, 0.272],
+                         [0.168, 0.686, 0.349],
+                         [0.189, 0.769, 0.393]])
+
+INFRARED_MATRIX = np.array([[0.0, 1.0, 0.0],
+                            [0.0, 0.0, 1.0],
+                            [-0.1, 0.9, 0.2]])
+
+SOBEL_X = np.array([[-1, 0, 1],
+                    [-2, 0, 2],
+                    [-1, 0, 1]], dtype=np.float64)
+SOBEL_Y = SOBEL_X.T
 
 def to_uint8(a):
     return np.clip(np.rint(a), 0, 255).astype(np.uint8)
 
 
 def get_brightness(img):
-    f = img.astype(np.float64)
-    return 0.114 * f[..., 0] + 0.587 * f[..., 1] + 0.299 * f[..., 2]
+    return img @ BRIGHTNESS_WEIGHTS
 
 
 def box_blur(a, r):
     if r <= 0:
         return a.astype(np.float64)
     k = 2 * r + 1
-    h, w = a.shape
 
     p = np.pad(a.astype(np.float64), ((r, r), (0, 0)), mode="edge")
-    a = sum(p[i:i + h] for i in range(k)) / k
+    a = sliding_window_view(p, k, axis=0).mean(axis=-1)
 
     p = np.pad(a, ((0, 0), (r, r)), mode="edge")
-    a = sum(p[:, i:i + w] for i in range(k)) / k
-    return a
+    return sliding_window_view(p, k, axis=1).mean(axis=-1)
 
 
 def make_sepia(img):
-    m = np.array([[0.131, 0.534, 0.272],
-                  [0.168, 0.686, 0.349],
-                  [0.189, 0.769, 0.393]])
-    return img.astype(np.float64) @ m.T
-
+    return img @ SEPIA_MATRIX.T
 
 class ImageFilter(ABC):
 
@@ -90,7 +99,7 @@ class Resize(ImageFilter):
         if self.method == "nearest":
             y = np.clip(np.rint(ys), 0, h - 1).astype(int)
             x = np.clip(np.rint(xs), 0, w - 1).astype(int)
-            return image[y][:, x]
+            return image[np.ix_(y, x)]
 
         ys = np.clip(ys, 0, h - 1)
         xs = np.clip(xs, 0, w - 1)
@@ -104,8 +113,8 @@ class Resize(ImageFilter):
         wx = (xs - x0)[None, :, None]
 
         f = image.astype(np.float64)
-        top = f[y0][:, x0] * (1 - wx) + f[y0][:, x1] * wx
-        bottom = f[y1][:, x0] * (1 - wx) + f[y1][:, x1] * wx
+        top = f[np.ix_(y0, x0)] * (1 - wx) + f[np.ix_(y0, x1)] * wx
+        bottom = f[np.ix_(y1, x0)] * (1 - wx) + f[np.ix_(y1, x1)] * wx
         return to_uint8(top * (1 - wy) + bottom * wy)
 
 
@@ -121,9 +130,8 @@ class Antique(ImageFilter):
         self.intensity = intensity
 
     def apply_filter(self, image):
-        original = image.astype(np.float64)
-        sepia = make_sepia(image)
-        return to_uint8((1 - self.intensity) * original + self.intensity * sepia)
+        return to_uint8(np.average([image, make_sepia(image)], axis=0,
+                                   weights=[1 - self.intensity, self.intensity]))
 
 
 class FadeColor(ImageFilter):
@@ -135,12 +143,10 @@ class FadeColor(ImageFilter):
         self.level = level
 
     def apply_filter(self, image):
-        f = image.astype(np.float64)
         gray = get_brightness(image)[..., None]
 
-        faded = gray + (1 - self.desaturation) * (f - gray)
-        result = (1 - self.alpha) * faded + self.alpha * self.level
-        return to_uint8(result)
+        faded = gray + (1 - self.desaturation) * (image - gray)
+        return to_uint8((1 - self.alpha) * faded + self.alpha * self.level)
 
 
 class FilmEffect(ImageFilter):
@@ -150,19 +156,14 @@ class FilmEffect(ImageFilter):
         self.seed = seed
 
     def apply_filter(self, image):
-        f = image.astype(np.float64)
-        b, g, r = f[..., 0], f[..., 1], f[..., 2]
-
-        nir = np.clip(0.2 * r + 0.9 * g - 0.1 * b, 0, 255)
-
-        result = np.stack([g, r, nir], axis=-1)
+        result = np.clip(image @ INFRARED_MATRIX.T, 0, 255)
 
         result = (result - 128.0) * self.contrast + 128.0
 
         rng = np.random.default_rng(self.seed)
         noise = rng.normal(0.0, self.grain, size=result.shape[:2])
         result = result + noise[..., None]
-        return to_uint8(result)
+        return to_uint8(result + noise[..., None])
 
 
 class Matte(ImageFilter):
@@ -178,15 +179,12 @@ class Matte(ImageFilter):
         y = (np.arange(h) + 0.5 - h / 2) / (h / 2)
         x = (np.arange(w) + 0.5 - w / 2) / (w / 2)
 
-        dist = np.sqrt(y[:, None] ** 2 + x[None, :] ** 2)
+        dist = np.hypot(y[:, None], x[None, :])
 
         t = np.clip((dist - self.radius) / self.feather, 0, 1)
-        mask = t * t * (3 - 2 * t)
+        mask = (t * t * (3 - 2 * t))[..., None]
 
-        mask = mask[..., None]
-        result = image.astype(np.float64) * (1 - mask) + 255.0 * mask
-        return to_uint8(result)
-
+        return to_uint8(image * (1 - mask) + 255.0 * mask)
 
 class AgedPhoto(ImageFilter):
     def __init__(self, noise=12.0, scratches=40, dust=300, seed=None):
@@ -237,10 +235,10 @@ class Neon(ImageFilter):
 
     @staticmethod
     def sobel(gray):
-        p = np.pad(gray, 1, mode="edge")
-        gx = (p[:-2, 2:] + 2 * p[1:-1, 2:] + p[2:, 2:]) - (p[:-2, :-2] + 2 * p[1:-1, :-2] + p[2:, :-2])
-        gy = (p[2:, :-2] + 2 * p[2:, 1:-1] + p[2:, 2:]) - (p[:-2, :-2] + 2 * p[:-2, 1:-1] + p[:-2, 2:])
-        return np.sqrt(gx ** 2 + gy ** 2)
+        windows = sliding_window_view(np.pad(gray, 1, mode="edge"), (3, 3))
+        gx = np.einsum("ijkl,kl->ij", windows, SOBEL_X)
+        gy = np.einsum("ijkl,kl->ij", windows, SOBEL_Y)
+        return np.hypot(gx, gy)
 
     def apply_filter(self, image):
         gray = box_blur(get_brightness(image), 1)
@@ -254,7 +252,7 @@ class Neon(ImageFilter):
 
         light = np.clip(edges + 0.6 * glow, 0, 1)[..., None]
         core = (edges ** 3)[..., None]
-        result = 0.12 * image.astype(np.float64) + light * self.color + core * 0.5 * (255.0 - self.color)
+        result = 0.12 * image + light * self.color + core * 0.5 * (255.0 - self.color)
         return to_uint8(result)
 
 
